@@ -85,7 +85,6 @@ for your environment. They never share sources or entries with the IP output.
 
 - [SSO configuration](docs/SSO.md)
 - [SQLite backup and maintenance](docs/BACKUPS.md)
-- [Release and container publishing](docs/RELEASING.md)
 - [Cloudflare Workers deployment](docs/CLOUDFLARE.md)
 - [Environment template](.env.example)
 - [Cloudflare environment template](.env.cloudflare.example)

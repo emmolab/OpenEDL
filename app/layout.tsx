@@ -29,7 +29,9 @@ export async function generateMetadata(): Promise<Metadata> {
     title,
     description,
     icons: {
-      icon: applicationIcon,
+      icon: brandingImage
+        ? applicationIcon
+        : [{ url: applicationIcon, type: "image/svg+xml", sizes: "any" }],
       shortcut: applicationIcon,
     },
     openGraph: {

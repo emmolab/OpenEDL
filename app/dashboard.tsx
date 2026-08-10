@@ -425,11 +425,17 @@ export function Dashboard() {
       const icon = document.createElement("link");
       icon.rel = "icon";
       icon.href = faviconUrl;
+      if (!brandingImageVersion) icon.type = "image/svg+xml";
       document.head.append(icon);
       return;
     }
     icons.forEach((icon) => {
       icon.href = faviconUrl;
+      if (brandingImageVersion) {
+        icon.removeAttribute("type");
+      } else {
+        icon.type = "image/svg+xml";
+      }
     });
   }, [brandingImageVersion]);
 
@@ -892,15 +898,7 @@ export function Dashboard() {
   }
 
   if (setupRequired === null) {
-    return (
-      <main className="auth-shell">
-        <section className="auth-card setup-loading" aria-live="polite">
-          <BrandMark brandingImageVersion={brandingImageVersion} />
-          <div className="loading-orbit" aria-hidden="true" />
-          <p>Preparing secure access…</p>
-        </section>
-      </main>
-    );
+    return null;
   }
 
   if (setupRequired) {
@@ -914,109 +912,190 @@ export function Dashboard() {
 
   if (needsToken) {
     return (
-      <main className="auth-shell">
-        <section className="auth-card">
-          <BrandMark brandingImageVersion={brandingImageVersion} />
-          <p className="eyebrow">OpenEDL control plane</p>
-          <h1>Secure management access</h1>
-          <p>
-            {emergencyLocalRecovery
-              ? "Emergency access accepts an active local administrator account."
-              : ssoEnforced
-                ? "Sign in with your organization’s identity provider."
-                : "Sign in with a local account or your organization’s identity provider."}{" "}
-            Public EDL endpoints remain available without a management
-            session.
-          </p>
-          {notice && <p className="form-error">{notice}</p>}
-          {(localAuthEnabled || emergencyLocalRecovery) && (
-            <form className="local-auth-form" onSubmit={localSignIn}>
-              <label htmlFor="local-email">Email address</label>
-              <input
-                id="local-email"
-                type="email"
-                value={localEmail}
-                onChange={(event) => setLocalEmail(event.target.value)}
-                autoComplete="username"
-                required
-              />
-              <label htmlFor="local-password">Password</label>
-              <input
-                id="local-password"
-                type="password"
-                value={localPassword}
-                onChange={(event) => setLocalPassword(event.target.value)}
-                autoComplete="current-password"
-                required
-              />
-              <button
-                className="primary-button"
-                type="submit"
-                disabled={isSigningIn}
-              >
-                {isSigningIn
-                  ? "Signing in…"
-                  : emergencyLocalRecovery
-                    ? "Use emergency local access"
-                    : "Sign in"}
-              </button>
-            </form>
-          )}
-          {providers.length > 0 && (
-            <>
-              {(localAuthEnabled || emergencyLocalRecovery) && (
-                <div className="auth-divider">
-                  <span>or continue with SSO</span>
-                </div>
-              )}
-              <div className="sso-options">
-                {providers.map((provider) => (
-                  <a
-                    href={`/api/auth/login/${provider.id}?return_to=/`}
-                    key={provider.id}
-                  >
-                    <span aria-hidden="true">
-                      {provider.id === "microsoft"
-                        ? "M"
-                        : provider.id === "google"
-                          ? "G"
-                          : "↗"}
-                    </span>
-                    Continue with {provider.name}
-                  </a>
-                ))}
+      <main className="auth-shell auth-shell--login">
+        <div className="auth-layout">
+          <section className="auth-intro" aria-labelledby="auth-intro-title">
+            <div className="auth-brand-lockup">
+              <BrandMark brandingImageVersion={brandingImageVersion} />
+              <div>
+                <strong>OpenEDL</strong>
+                <span>Signal control</span>
               </div>
-            </>
-          )}
-          {ssoEnforced &&
-            emergencyLocalAuthEnabled &&
-            !emergencyLocalRecovery && (
-              <Link className="emergency-auth-link" href="/?local_recovery=1">
-                SSO unavailable? Use emergency local access
-              </Link>
-            )}
-          {adminTokenEnabled && (
-            <div className="auth-divider">
-              <span>or use recovery access</span>
             </div>
-          )}
-          {adminTokenEnabled && (
-            <form onSubmit={unlock}>
-              <label htmlFor="admin-token">Admin token</label>
-              <input
-                id="admin-token"
-                type="password"
-                value={tokenDraft}
-                onChange={(event) => setTokenDraft(event.target.value)}
-                autoComplete="current-password"
-                required
-              />
-              <button className="primary-button" type="submit">
-                Use admin token
-              </button>
-            </form>
-          )}
-        </section>
+
+            <div className="auth-intro-copy">
+              <p className="auth-kicker">
+                <span aria-hidden="true" /> External dynamic list management
+              </p>
+              <h1 id="auth-intro-title">
+                Intelligence in.
+                <br />
+                <em>Active defense out.</em>
+              </h1>
+              <p>
+                Bring every threat feed into one trusted control plane. OpenEDL
+                keeps your lists clean, current, and ready for enforcement.
+              </p>
+            </div>
+
+            <div className="auth-capabilities" aria-label="OpenEDL capabilities">
+              <article>
+                <span>01</span>
+                <strong>Aggregate</strong>
+                <small>Unify vendor and internal intelligence.</small>
+              </article>
+              <article>
+                <span>02</span>
+                <strong>Normalize</strong>
+                <small>Remove noise, duplicates, and conflicts.</small>
+              </article>
+              <article>
+                <span>03</span>
+                <strong>Publish</strong>
+                <small>Deliver enforcement-ready EDL endpoints.</small>
+              </article>
+            </div>
+
+            <p className="auth-public-status">
+              <i aria-hidden="true" /> Public EDL endpoints remain online
+            </p>
+          </section>
+
+          <section className="auth-card" aria-labelledby="auth-title">
+            <div className="auth-card-heading">
+              <p className="eyebrow">
+                {emergencyLocalRecovery ? "Recovery access" : "Welcome back"}
+              </p>
+              <h2 id="auth-title">
+                {emergencyLocalRecovery
+                  ? "Emergency sign in"
+                  : "Sign in to OpenEDL"}
+              </h2>
+              <p>
+                {emergencyLocalRecovery
+                  ? "Use an active local administrator account to regain access."
+                  : ssoEnforced
+                    ? "Continue with your organization’s identity provider."
+                    : "Use your local account or continue with your organization’s identity provider."}
+              </p>
+            </div>
+
+            {notice && (
+              <p className="form-error" role="alert">
+                {notice}
+              </p>
+            )}
+
+            {(localAuthEnabled || emergencyLocalRecovery) && (
+              <form className="local-auth-form" onSubmit={localSignIn}>
+                <div className="auth-field">
+                  <label htmlFor="local-email">Email address</label>
+                  <input
+                    id="local-email"
+                    type="email"
+                    value={localEmail}
+                    onChange={(event) => setLocalEmail(event.target.value)}
+                    autoComplete="username"
+                    placeholder="you@company.com"
+                    required
+                  />
+                </div>
+                <div className="auth-field">
+                  <label htmlFor="local-password">Password</label>
+                  <input
+                    id="local-password"
+                    type="password"
+                    value={localPassword}
+                    onChange={(event) => setLocalPassword(event.target.value)}
+                    autoComplete="current-password"
+                    placeholder="Enter your password"
+                    required
+                  />
+                </div>
+                <button
+                  className="primary-button auth-submit"
+                  type="submit"
+                  disabled={isSigningIn}
+                >
+                  {isSigningIn
+                    ? "Signing in…"
+                    : emergencyLocalRecovery
+                      ? "Use emergency local access"
+                      : "Sign in"}
+                  {!isSigningIn && <span aria-hidden="true">→</span>}
+                </button>
+              </form>
+            )}
+
+            {providers.length > 0 && (
+              <>
+                {(localAuthEnabled || emergencyLocalRecovery) && (
+                  <div className="auth-divider">
+                    <span>or continue with SSO</span>
+                  </div>
+                )}
+                <div className="sso-options">
+                  {providers.map((provider) => (
+                    <a
+                      href={`/api/auth/login/${provider.id}?return_to=/`}
+                      key={provider.id}
+                    >
+                      <span aria-hidden="true">
+                        {provider.id === "microsoft"
+                          ? "M"
+                          : provider.id === "google"
+                            ? "G"
+                            : "↗"}
+                      </span>
+                      Continue with {provider.name}
+                      <i aria-hidden="true">→</i>
+                    </a>
+                  ))}
+                </div>
+              </>
+            )}
+
+            {ssoEnforced &&
+              emergencyLocalAuthEnabled &&
+              !emergencyLocalRecovery && (
+                <Link
+                  className="emergency-auth-link"
+                  href="/?local_recovery=1"
+                >
+                  SSO unavailable? Use emergency local access
+                </Link>
+              )}
+
+            {adminTokenEnabled && (
+              <div className="auth-divider">
+                <span>or use recovery access</span>
+              </div>
+            )}
+            {adminTokenEnabled && (
+              <form className="token-auth-form" onSubmit={unlock}>
+                <div className="auth-field">
+                  <label htmlFor="admin-token">Admin token</label>
+                  <input
+                    id="admin-token"
+                    type="password"
+                    value={tokenDraft}
+                    onChange={(event) => setTokenDraft(event.target.value)}
+                    autoComplete="current-password"
+                    placeholder="Enter recovery token"
+                    required
+                  />
+                </div>
+                <button className="secondary-button" type="submit">
+                  Use admin token
+                </button>
+              </form>
+            )}
+
+            <p className="auth-security-note">
+              <span aria-hidden="true">◆</span> Protected management session
+            </p>
+          </section>
+        </div>
       </main>
     );
   }
