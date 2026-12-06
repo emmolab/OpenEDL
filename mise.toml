@@ -1,0 +1,26 @@
+[settings]
+idiomatic_version_file_enable_tools = ["node"]
+
+[tasks."deps:install"]
+description = "Install the dependencies recorded in package-lock.json"
+run = "npm ci"
+
+[tasks."deps:outdated"]
+description = "Show available updates for direct npm dependencies"
+run = "npm outdated"
+
+[tasks."deps:update"]
+description = "Update dependencies within the ranges in package.json"
+run = "npm update"
+
+[tasks."deps:audit"]
+description = "Audit the npm lockfile for known vulnerabilities"
+run = "npm audit"
+
+[tasks."deps:audit:fix"]
+description = "Apply npm audit fixes within the declared dependency ranges"
+run = "npm audit fix --package-lock-only"
+
+[tasks."deps:verify"]
+description = "Verify a clean install and run the same checks as CI"
+run = ["npm ci", "npm run lint", "npm run typecheck", "npm test"]

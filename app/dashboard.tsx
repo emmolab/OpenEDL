@@ -281,7 +281,9 @@ export function Dashboard() {
   const loadDashboard = useCallback(async () => {
     setIsLoading(true);
     try {
-      const response = await apiFetch("/api/dashboard", { cache: "no-store" });
+      const response = await apiFetch("/api/dashboard?entries=preview", {
+        cache: "no-store",
+      });
       if (response.status === 401) {
         setNeedsToken(true);
         setData(null);
@@ -426,7 +428,7 @@ export function Dashboard() {
       icon.rel = "icon";
       icon.href = faviconUrl;
       if (!brandingImageVersion) icon.type = "image/svg+xml";
-      document.head.append(icon);
+      document.head.appendChild(icon);
       return;
     }
     icons.forEach((icon) => {
@@ -1571,9 +1573,9 @@ export function Dashboard() {
                               </li>
                             ))}
                           </ol>
-                          {list.entries.length > 8 && (
+                          {list.entryCount > 8 && (
                             <div className="code-fade">
-                              + {displayNumber(list.entries.length - 8)} more
+                              + {displayNumber(list.entryCount - 8)} more
                             </div>
                           )}
                         </div>

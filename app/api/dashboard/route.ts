@@ -6,8 +6,9 @@ export async function GET(request: Request) {
     return Response.json({ error: "Sign-in required." }, { status: 401 });
   }
 
+  const preview = new URL(request.url).searchParams.get("entries") === "preview";
   try {
-    return Response.json(await getDashboard());
+    return Response.json(await getDashboard(preview ? 8 : undefined));
   } catch (error) {
     return Response.json(
       {

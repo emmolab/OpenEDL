@@ -64,6 +64,36 @@ http://localhost:3000/edl/url-blocklist
 The domain and URL outputs start empty so you can choose appropriate sources
 for your environment. They never share sources or entries with the IP output.
 
+### Updating dependencies
+
+With mise installed, run these commands from the repository root:
+
+```bash
+mise run deps:install    # Install the committed lockfile
+mise run deps:outdated   # Compare installed, wanted, and latest versions
+mise run deps:update     # Apply updates allowed by package.json
+mise run deps:audit      # Report vulnerabilities in the npm lockfile
+mise run deps:audit:fix  # Apply compatible fixes to the lockfile
+mise run deps:verify     # Reinstall, lint, type-check, and test
+```
+
+Mise selects the Node.js toolchain and runs npm. npm manages package versions
+in `package.json` and the resolved dependency tree in `package-lock.json`.
+The fix task can update the lockfile and still exit with an error if advisories
+remain. Run `mise run deps:audit` to see the remaining findings. Install-script
+approval warnings are separate from the audit result.
+Use `mise exec -- npm audit --omit=dev` for a separate view of production npm dependencies.
+
+To move an exact pin or cross a major version, choose a target and run
+`mise exec -- npm install --save-exact next@<version>` (replace `<version>` with the target version).
+Add `--save-dev` for development dependencies. Review and commit
+`package.json` and `package-lock.json` together when both change.
+
+Local mise tasks and CI use the Node.js version in `.node-version`. When
+updating Node.js, update that file and both Node.js image tags in `Dockerfile`
+together. Dependabot is configured to propose weekly updates for npm
+packages, Docker images, and GitHub Actions.
+
 ## Configuration notes
 
 - Set `CONFIG_ENCRYPTION_KEY` before adding SSO providers or authenticated API sources in the UI:

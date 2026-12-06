@@ -8,7 +8,7 @@ const SUPPORTED_IMAGE_TYPES = new Set([
 
 export type ParsedBrandingImage = {
   contentType: "image/png" | "image/jpeg" | "image/webp";
-  bytes: Uint8Array;
+  bytes: Uint8Array<ArrayBuffer>;
 };
 
 function hasBytes(bytes: Uint8Array, offset: number, expected: number[]) {

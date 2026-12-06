@@ -1,7 +1,7 @@
 import { env } from "cloudflare:workers";
 import {
   aggregateEntries,
-  downloadSource,
+  fetchSource,
   normalizeEntries,
   parseCachedEntries,
   type EdlType,
@@ -150,6 +150,10 @@ export type SourceRow = {
   json_path: string;
   enabled: number;
   cached_entries: string;
+  cache_etag: string | null;
+  cache_last_modified: string | null;
+  cache_digest: string | null;
+  cache_revision: number;
   entry_count: number;
   status: SourceStatus;
   last_checked_at: string | null;
@@ -341,6 +345,9 @@ async function createSchema(database: D1Database) {
       "CREATE INDEX IF NOT EXISTS block_audit_list_time_idx ON block_audit_events(list_id, occurred_at)",
     ),
     database.prepare(
+      "CREATE INDEX IF NOT EXISTS block_audit_list_id_idx ON block_audit_events(list_id, id)",
+    ),
+    database.prepare(
       "CREATE INDEX IF NOT EXISTS block_audit_entry_idx ON block_audit_events(entry)",
     ),
     database.prepare(
@@ -380,6 +387,10 @@ async function createSchema(database: D1Database) {
       "json_path",
       "ALTER TABLE sources ADD COLUMN json_path TEXT NOT NULL DEFAULT ''",
     ],
+    ["cache_etag", "ALTER TABLE sources ADD COLUMN cache_etag TEXT"],
+    ["cache_last_modified", "ALTER TABLE sources ADD COLUMN cache_last_modified TEXT"],
+    ["cache_digest", "ALTER TABLE sources ADD COLUMN cache_digest TEXT"],
+    ["cache_revision", "ALTER TABLE sources ADD COLUMN cache_revision INTEGER NOT NULL DEFAULT 0"],
   ] as const;
   for (const [column, statement] of sourceMigrations) {
     if (!columnNames.has(column)) {
@@ -528,6 +539,8 @@ async function createSchema(database: D1Database) {
         name = 'Emerging Threats Block IPs',
         url = 'https://rules.emergingthreats.net/fwrules/emerging-Block-IPs.txt',
         status = 'pending',
+        cache_etag = NULL, cache_last_modified = NULL, cache_digest = NULL,
+        cache_revision = cache_revision + 1,
         next_refresh_at = CURRENT_TIMESTAMP,
         updated_at = CURRENT_TIMESTAMP
        WHERE url = 'https://feodotracker.abuse.ch/downloads/ipblocklist.txt'`,
@@ -1710,7 +1723,7 @@ export async function getSourcesForList(listId: number) {
   return results;
 }
 
-export async function getDashboard() {
+export async function getDashboard(previewLimit?: number) {
   const lists = await getLists();
   const dashboardLists = await Promise.all(
     lists.map(async (list) => {
@@ -1751,7 +1764,9 @@ export async function getDashboard() {
           updated_at: source.updated_at,
           role: source.role,
         })),
-        entries: aggregate.entries,
+        entries: previewLimit === undefined
+          ? aggregate.entries
+          : aggregate.entries.slice(0, previewLimit),
         entryCount: aggregate.entries.length,
         excludedCount: aggregate.excludedCount,
         duplicateCount: aggregate.duplicateCount,
@@ -1926,6 +1941,8 @@ export async function updateRemoteSource(
             ELSE COALESCE(?, api_secret_iv)
           END,
           json_path = ?, refresh_interval_minutes = ?,
+          cache_etag = NULL, cache_last_modified = NULL, cache_digest = NULL,
+          cache_revision = cache_revision + 1,
           next_refresh_at = CURRENT_TIMESTAMP,
           status = CASE WHEN enabled = 1 THEN 'pending' ELSE 'disabled' END,
           last_error = NULL, updated_at = CURRENT_TIMESTAMP
@@ -2007,6 +2024,7 @@ export async function updateManualSource(
     .prepare(
       `UPDATE sources SET
         name = ?, manual_entries = ?, cached_entries = ?, entry_count = ?,
+        cache_digest = NULL, cache_revision = cache_revision + 1,
         status = 'healthy', last_checked_at = CURRENT_TIMESTAMP,
         last_success_at = CURRENT_TIMESTAMP, last_error = NULL,
         updated_at = CURRENT_TIMESTAMP
@@ -2028,20 +2046,28 @@ export async function refreshSource(
   sourceId: number,
   database = getD1(),
   initialize = true,
-  trackAudit = true,
+  beforeCacheChange?: () => Promise<unknown>,
 ) {
   if (initialize) await ensureDatabase(database);
   const source = await database
-    .prepare("SELECT * FROM sources WHERE id = ?")
+    .prepare(
+      `SELECT kind, url, type, format, manual_entries, api_provider,
+              api_auth_type, api_auth_header, api_secret_ciphertext, api_secret_iv,
+              json_path, cache_etag, cache_last_modified, cache_digest,
+              cache_revision, entry_count
+       FROM sources WHERE id = ?`,
+    )
     .bind(sourceId)
-    .first<SourceRow>();
+    .first<Pick<SourceRow,
+      "kind" | "url" | "type" | "format" | "manual_entries" | "api_provider" |
+      "api_auth_type" | "api_auth_header" | "api_secret_ciphertext" | "api_secret_iv" |
+      "json_path" | "cache_etag" | "cache_last_modified" | "cache_digest" |
+      "cache_revision" | "entry_count"
+    >>();
   if (!source) throw new Error("Source not found.");
-  const listIds = trackAudit
-    ? await getListIdsForSource(database, sourceId)
-    : [];
-  const before = trackAudit
-    ? await snapshotLists(database, listIds)
-    : new Map<number, AuditListState>();
+  const audit = beforeCacheChange
+    ? null
+    : refreshAudit(database, () => getListIdsForSource(database, sourceId), "source_refresh");
   const startedAt = Date.now();
   logInfo("source.refresh.started", {
     sourceId,
@@ -2049,7 +2075,6 @@ export async function refreshSource(
   });
 
   try {
-    const limits = await getSourceSafetyLimits(database, false);
     const apiHeaders: Record<string, string> = {};
     if (
       source.kind === "remote" &&
@@ -2069,56 +2094,69 @@ export async function refreshSource(
         apiHeaders[source.api_auth_header || "X-API-Key"] = secret;
       }
     }
-    const raw =
-      source.kind === "manual"
-        ? source.manual_entries
-        : await downloadSource(source.url ?? "", {
-            headers: apiHeaders,
-            maxBytes:
-              (source.api_provider
-                ? limits.apiSourceMaxMb
-                : limits.remoteSourceMaxMb) * 1_000_000,
-          });
-    const entries = normalizeEntries(
-      raw,
-      source.type,
-      source.format,
-      source.json_path,
-    );
-    if (entries.length === 0) {
-      throw new Error("No valid entries matched this source type.");
+    let remote: Awaited<ReturnType<typeof fetchSource>> | null = null;
+    if (source.kind === "remote") {
+      const limits = await getSourceSafetyLimits(database, false);
+      const maxMb = source.api_provider ? limits.apiSourceMaxMb : limits.remoteSourceMaxMb;
+      remote = await fetchSource(source.url ?? "", {
+        headers: apiHeaders,
+        etag: source.cache_etag,
+        lastModified: source.cache_last_modified,
+        maxBytes: maxMb * 1_000_000,
+      });
+    }
+    const raw = remote ? remote.body : source.manual_entries;
+    let entryCount = source.entry_count;
+    let digest = source.cache_digest;
+    let changedEntries: string | null = null;
+    if (raw !== null) {
+      const entries = normalizeEntries(raw, source.type, source.format, source.json_path);
+      if (entries.length === 0) {
+        throw new Error("No valid entries matched this source type.");
+      }
+      entryCount = entries.length;
+      const serialized = JSON.stringify(entries);
+      const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(serialized));
+      digest = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+      if (digest !== source.cache_digest) changedEntries = serialized;
     }
 
-    await database
+    if (changedEntries !== null) {
+      await (beforeCacheChange ?? audit?.snapshot)?.();
+    }
+    const update = await database
       .prepare(
         `UPDATE sources
-         SET cached_entries = ?, entry_count = ?, status = 'healthy',
-             last_checked_at = CURRENT_TIMESTAMP,
+         SET ${changedEntries === null ? "" : "cached_entries = ?, entry_count = ?,"}
+             cache_etag = ?, cache_last_modified = ?, cache_digest = ?,
+             cache_revision = cache_revision + 1,
+             status = 'healthy', last_checked_at = CURRENT_TIMESTAMP,
              last_success_at = CURRENT_TIMESTAMP,
-             last_error = NULL, updated_at = CURRENT_TIMESTAMP
-             , next_refresh_at = CASE
+             last_error = NULL, updated_at = CURRENT_TIMESTAMP,
+             next_refresh_at = CASE
                WHEN kind = 'remote'
                  THEN datetime('now', '+' || refresh_interval_minutes || ' minutes')
                ELSE NULL
              END
-         WHERE id = ?`,
+         WHERE id = ? AND cache_revision = ?`,
       )
-      .bind(JSON.stringify(entries), entries.length, sourceId)
+      .bind(
+        ...(changedEntries === null ? [] : [changedEntries, entryCount]),
+        remote?.etag ?? null, remote?.lastModified ?? null, digest,
+        sourceId, source.cache_revision,
+      )
       .run();
-    if (trackAudit) {
-      await recordListChanges(
-        database,
-        before,
-        listIds,
-        "source_refresh",
-      );
+    if (!update.meta.changes) {
+      return { ok: false, sourceId, error: "Source changed during refresh. Retry the refresh." };
     }
+    await audit?.record();
     logInfo("source.refresh.completed", {
       sourceId,
-      entries: entries.length,
+      entries: entryCount,
+      cacheChanged: changedEntries !== null,
       durationMs: Date.now() - startedAt,
     });
-    return { ok: true, sourceId, entryCount: entries.length };
+    return { ok: true, sourceId, entryCount };
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Unexpected refresh error.";
@@ -2132,9 +2170,9 @@ export async function refreshSource(
                  THEN datetime('now', '+' || refresh_interval_minutes || ' minutes')
                ELSE NULL
              END
-         WHERE id = ?`,
+         WHERE id = ? AND cache_revision = ?`,
       )
-      .bind(message, sourceId)
+      .bind(message, sourceId, source.cache_revision)
       .run();
     logError("source.refresh.failed", error, {
       sourceId,
@@ -2145,15 +2183,20 @@ export async function refreshSource(
 }
 
 export async function refreshList(listId: number) {
-  const sources = await getSourcesForList(listId);
+  await ensureDatabase();
   const database = getD1();
-  const before = await snapshotLists(database, [listId]);
+  const { results: sources } = await database
+    .prepare(`SELECT sources.id FROM sources
+              JOIN list_sources ON list_sources.source_id = sources.id
+              WHERE list_sources.list_id = ? AND sources.enabled = 1
+              ORDER BY list_sources.role, sources.name`)
+    .bind(listId)
+    .all<{ id: number }>();
+  const audit = refreshAudit(database, async () => [listId], "list_refresh");
   const results = await Promise.all(
-    sources
-      .filter((source) => source.enabled)
-      .map((source) => refreshSource(source.id, database, false, false)),
+    sources.map((source) => refreshSource(source.id, database, false, audit.snapshot)),
   );
-  await recordListChanges(database, before, [listId], "list_refresh");
+  await audit.record();
 
   return {
     ok: results.every((result) => result.ok),
@@ -2177,20 +2220,19 @@ export async function refreshDueSources(database = getD1()) {
     )
     .all<{ id: number }>();
 
-  const affectedListIds = new Set<number>();
-  for (const source of dueSources) {
-    const listIds = await getListIdsForSource(database, source.id);
-    listIds.forEach((listId) => affectedListIds.add(listId));
-  }
-  const listIds = [...affectedListIds];
-  const before = await snapshotLists(database, listIds);
+  const audit = refreshAudit(database, async () => {
+    const lists = await Promise.all(
+      dueSources.map((source) => getListIdsForSource(database, source.id)),
+    );
+    return lists.flat();
+  }, "scheduled_refresh");
 
   const results = await Promise.all(
     dueSources.map((source) =>
-      refreshSource(source.id, database, false, false),
+      refreshSource(source.id, database, false, audit.snapshot),
     ),
   );
-  await recordListChanges(database, before, listIds, "scheduled_refresh");
+  await audit.record();
   const summary = {
     ok: results.every((result) => result.ok),
     refreshed: results.length,
@@ -2232,6 +2274,7 @@ type AuditListState = {
 async function getListAuditState(
   database: D1Database,
   listId: number,
+  search?: { query: string; limit: number },
 ): Promise<AuditListState> {
   const { results } = await database
     .prepare(
@@ -2239,27 +2282,37 @@ async function getListAuditState(
               list_sources.role
        FROM sources
        INNER JOIN list_sources ON list_sources.source_id = sources.id
-       WHERE list_sources.list_id = ?`,
+       WHERE list_sources.list_id = ? AND sources.enabled = 1`,
     )
     .bind(listId)
     .all<Pick<SourceRow, "name" | "cached_entries" | "enabled" | "role">>();
   const excluded = new Set(
     results
-    .filter((source) => source.enabled && source.role === "exclude")
+      .filter((source) => source.enabled && source.role === "exclude")
       .flatMap((source) => parseCachedEntries(source.cached_entries)),
   );
+  const entries = new Set<string>();
   const sourceNames = new Map<string, Set<string>>();
   for (const source of results) {
     if (!source.enabled || source.role !== "include") continue;
     for (const entry of parseCachedEntries(source.cached_entries)) {
       if (excluded.has(entry)) continue;
-      const names = sourceNames.get(entry) ?? new Set<string>();
+      const alreadySeen = entries.has(entry);
+      entries.add(entry);
+      let names = sourceNames.get(entry);
+      if (!names) {
+        if (alreadySeen || (search && (
+          sourceNames.size >= search.limit ||
+          (search.query && !entry.toLowerCase().includes(search.query))
+        ))) continue;
+        names = new Set<string>();
+        sourceNames.set(entry, names);
+      }
       names.add(source.name);
-      sourceNames.set(entry, names);
     }
   }
   return {
-    entries: new Set(sourceNames.keys()),
+    entries,
     sourceNames: new Map(
       [...sourceNames].map(([entry, names]) => [
         entry,
@@ -2300,6 +2353,22 @@ async function snapshotLists(database: D1Database, listIds: number[]) {
     snapshot.set(listId, await getListAuditState(database, listId));
   }
   return snapshot;
+}
+
+function refreshAudit(
+  database: D1Database,
+  getListIds: () => Promise<number[]>,
+  reason: string,
+) {
+  let before: Promise<Map<number, AuditListState>> | undefined;
+  return {
+    snapshot: () => before ??= getListIds().then((ids) => snapshotLists(database, ids)),
+    record: async () => {
+      if (!before) return;
+      const snapshot = await before;
+      await recordListChanges(database, snapshot, [...snapshot.keys()], reason);
+    },
+  };
 }
 
 async function recordListChanges(
@@ -2370,31 +2439,36 @@ async function recordListChanges(
 }
 
 async function backfillLifetimeBlockedEntries(database: D1Database) {
-  await database
-    .prepare(
-      `INSERT OR IGNORE INTO lifetime_blocked_entries (entry)
-       SELECT DISTINCT CAST(indicator.value AS TEXT)
-       FROM edl_lists
-       INNER JOIN list_sources AS include_links
-         ON include_links.list_id = edl_lists.id
-         AND include_links.role = 'include'
-       INNER JOIN sources AS include_sources
-         ON include_sources.id = include_links.source_id
-         AND include_sources.enabled = 1
-       INNER JOIN json_each(include_sources.cached_entries) AS indicator
+  const completed = await database
+    .prepare("SELECT 1 FROM app_settings WHERE key = 'lifetime_blocks_backfilled'")
+    .first();
+  if (completed) return;
+
+  await database.batch([
+    database.prepare(
+      `WITH published AS (
+         SELECT list_sources.list_id, CAST(indicator.value AS TEXT) AS entry
+         FROM list_sources
+         JOIN sources ON sources.id = list_sources.source_id AND sources.enabled = 1
+         JOIN json_each(sources.cached_entries) AS indicator
+         WHERE list_sources.role = 'include'
+         EXCEPT
+         SELECT list_sources.list_id, CAST(indicator.value AS TEXT) AS entry
+         FROM list_sources
+         JOIN sources ON sources.id = list_sources.source_id AND sources.enabled = 1
+         JOIN json_each(sources.cached_entries) AS indicator
+         WHERE list_sources.role = 'exclude'
+       )
+       INSERT OR IGNORE INTO lifetime_blocked_entries (entry)
+       SELECT DISTINCT entry FROM published
        WHERE NOT EXISTS (
-           SELECT 1
-           FROM list_sources AS exclude_links
-           INNER JOIN sources AS exclude_sources
-             ON exclude_sources.id = exclude_links.source_id
-             AND exclude_sources.enabled = 1
-           INNER JOIN json_each(exclude_sources.cached_entries) AS exclusion
-           WHERE exclude_links.list_id = edl_lists.id
-             AND exclude_links.role = 'exclude'
-             AND exclusion.value = indicator.value
-         )`,
-    )
-    .run();
+         SELECT 1 FROM app_settings WHERE key = 'lifetime_blocks_backfilled'
+       )`,
+    ),
+    database.prepare(
+      "INSERT OR IGNORE INTO app_settings (key, value) VALUES ('lifetime_blocks_backfilled', '1')",
+    ),
+  ]);
 }
 
 export async function getBlockAudit(input: {
@@ -2429,41 +2503,43 @@ export async function getBlockAudit(input: {
   }> = [];
   let activeCount = 0;
   for (const list of lists) {
-    const state = await getListAuditState(database, list.id);
+    const state = await getListAuditState(database, list.id, {
+      query,
+      limit: limit - active.length,
+    });
     activeCount += state.entries.size;
-    for (const entry of state.entries) {
-      if (query && !entry.toLowerCase().includes(query)) continue;
-      if (active.length < limit) {
-        active.push({
-          listId: list.id,
-          listName: list.name,
-          listType: list.type,
-          entry,
-          sourceNames: state.sourceNames.get(entry) ?? [],
-        });
-      }
+    for (const [entry, sourceNames] of state.sourceNames) {
+      active.push({
+        listId: list.id,
+        listName: list.name,
+        listType: list.type,
+        entry,
+        sourceNames,
+      });
     }
   }
 
-  const searchPattern = `%${query.replaceAll("%", "\\%").replaceAll("_", "\\_")}%`;
+  const conditions: string[] = [];
+  const parameters: (string | number)[] = [];
+  if (input.listId !== undefined) {
+    conditions.push("block_audit_events.list_id = ?");
+    parameters.push(input.listId);
+  }
+  if (query) {
+    conditions.push("instr(lower(block_audit_events.entry), ?) > 0");
+    parameters.push(query);
+  }
   const { results: eventRows } = await database
     .prepare(
       `SELECT block_audit_events.*, edl_lists.name AS list_name,
               edl_lists.type AS list_type
        FROM block_audit_events
        INNER JOIN edl_lists ON edl_lists.id = block_audit_events.list_id
-       WHERE (? IS NULL OR block_audit_events.list_id = ?)
-         AND (? = '' OR block_audit_events.entry LIKE ? ESCAPE '\\')
+       ${conditions.length ? `WHERE ${conditions.join(" AND ")}` : ""}
        ORDER BY block_audit_events.id DESC
        LIMIT ?`,
     )
-    .bind(
-      input.listId ?? null,
-      input.listId ?? null,
-      query,
-      searchPattern,
-      limit,
-    )
+    .bind(...parameters, limit)
     .all<BlockAuditEvent>();
   const events = eventRows.map((event) => {
     let sourceNames: string[] = [];
@@ -2551,6 +2627,7 @@ export async function unblockPublishedEntry(listId: number, value: string) {
     await database
       .prepare(
         `UPDATE sources SET manual_entries = ?, cached_entries = ?,
+          cache_digest = NULL, cache_revision = cache_revision + 1,
            entry_count = ?, last_checked_at = CURRENT_TIMESTAMP,
            last_success_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
          WHERE id = ?`,

@@ -129,3 +129,39 @@ test("enforces a caller-supplied source download limit", async () => {
     globalThis.fetch = originalFetch;
   }
 });
+
+test("cancels an oversized feed while it is still streaming", async (t) => {
+  let cancelled = false;
+  const body = new ReadableStream({
+    pull(controller) {
+      controller.enqueue(new Uint8Array(4));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  t.mock.method(globalThis, "fetch", async () => new Response(body));
+
+  await assert.rejects(
+    downloadSource("https://example.com/feed", { maxBytes: 6 }),
+    /safety limit/,
+  );
+  assert.equal(cancelled, true);
+});
+
+test("decodes a UTF-8 character split between chunks at the byte limit", async (t) => {
+  const bytes = new TextEncoder().encode("aé");
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(bytes.slice(0, 2));
+      controller.enqueue(bytes.slice(2));
+      controller.close();
+    },
+  });
+  t.mock.method(globalThis, "fetch", async () => new Response(body));
+
+  assert.equal(
+    await downloadSource("https://example.com/feed", { maxBytes: bytes.length }),
+    "aé",
+  );
+});

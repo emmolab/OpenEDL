@@ -47,6 +47,10 @@ export const sources = sqliteTable(
     jsonPath: text("json_path").notNull().default(""),
     enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
     cachedEntries: text("cached_entries").notNull().default("[]"),
+    cacheEtag: text("cache_etag"),
+    cacheLastModified: text("cache_last_modified"),
+    cacheDigest: text("cache_digest"),
+    cacheRevision: integer("cache_revision").notNull().default(0),
     entryCount: integer("entry_count").notNull().default(0),
     status: text("status", {
       enum: ["pending", "healthy", "degraded", "disabled"],
@@ -175,6 +179,7 @@ export const blockAuditEvents = sqliteTable(
   },
   (table) => [
     index("block_audit_list_time_idx").on(table.listId, table.occurredAt),
+    index("block_audit_list_id_idx").on(table.listId, table.id),
     index("block_audit_entry_idx").on(table.entry),
   ],
 );

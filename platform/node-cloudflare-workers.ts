@@ -64,13 +64,19 @@ function emptyMeta(duration: number) {
 }
 
 class NodeD1PreparedStatement {
+  private readonly runOperation: <T>(operation: (database: DatabaseSync) => T) => T;
+  private readonly sql: string;
+  private readonly bindings: SQLInputValue[];
+
   constructor(
-    private readonly runOperation: <T>(
-      operation: (database: DatabaseSync) => T,
-    ) => T,
-    private readonly sql: string,
-    private readonly bindings: SQLInputValue[] = [],
-  ) {}
+    runOperation: <T>(operation: (database: DatabaseSync) => T) => T,
+    sql: string,
+    bindings: SQLInputValue[] = [],
+  ) {
+    this.runOperation = runOperation;
+    this.sql = sql;
+    this.bindings = bindings;
+  }
 
   bind(...values: unknown[]) {
     return new NodeD1PreparedStatement(

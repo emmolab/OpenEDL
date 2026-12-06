@@ -221,6 +221,8 @@ function extractCandidates(raw: string, format: SourceFormat, jsonPath = "") {
   return raw.split(/\r?\n/);
 }
 
+const compareEntries = new Intl.Collator(undefined, { numeric: true }).compare;
+
 export function normalizeEntries(
   raw: string,
   type: EdlType,
@@ -245,9 +247,7 @@ export function normalizeEntries(
     if (normalized) entries.add(normalized);
   }
 
-  return [...entries].sort((left, right) =>
-    left.localeCompare(right, undefined, { numeric: true }),
-  );
+  return [...entries].sort(compareEntries);
 }
 
 export function aggregateEntries(
@@ -259,10 +259,8 @@ export function aggregateEntries(
   const entries = [...included].filter((entry) => !excluded.has(entry));
 
   return {
-    entries: entries.sort((left, right) =>
-      left.localeCompare(right, undefined, { numeric: true }),
-    ),
-    excludedCount: [...included].filter((entry) => excluded.has(entry)).length,
+    entries: entries.sort(compareEntries),
+    excludedCount: included.size - entries.length,
     duplicateCount:
       includeSources.reduce((total, source) => total + source.length, 0) -
       included.size,
@@ -294,11 +292,13 @@ export function assertSafeSourceUrl(value: string) {
   return url;
 }
 
-export async function downloadSource(
+export async function fetchSource(
   urlValue: string,
   options: {
     headers?: Record<string, string>;
     maxBytes?: number;
+    etag?: string | null;
+    lastModified?: string | null;
   } = {},
 ) {
   const url = assertSafeSourceUrl(urlValue);
@@ -308,29 +308,67 @@ export async function downloadSource(
       accept: "text/plain, application/json, text/csv;q=0.9, */*;q=0.5",
       "user-agent": "OpenEDL/0.1 (+https://github.com/openedl)",
       ...options.headers,
+      ...(options.etag ? { "if-none-match": options.etag } : {}),
+      ...(options.lastModified ? { "if-modified-since": options.lastModified } : {}),
     },
     redirect: "follow",
     signal: AbortSignal.timeout(15_000),
   });
 
+  if (response.status === 304 && (options.etag || options.lastModified)) {
+    return {
+      body: null,
+      etag: response.headers.get("etag") ?? options.etag ?? null,
+      lastModified: response.headers.get("last-modified") ?? options.lastModified ?? null,
+    };
+  }
   if (!response.ok) {
+    void response.body?.cancel().catch(() => {});
     throw new Error(`Upstream returned HTTP ${response.status}.`);
   }
 
+  const sizeError = `Source is larger than the ${maxBytes / 1_000_000} MB safety limit.`;
   const declaredSize = Number(response.headers.get("content-length") ?? 0);
   if (declaredSize > maxBytes) {
-    throw new Error(
-      `Source is larger than the ${maxBytes / 1_000_000} MB safety limit.`,
-    );
+    void response.body?.cancel().catch(() => {});
+    throw new Error(sizeError);
   }
 
-  const body = await response.text();
-  if (new TextEncoder().encode(body).byteLength > maxBytes) {
-    throw new Error(
-      `Source is larger than the ${maxBytes / 1_000_000} MB safety limit.`,
-    );
+  let body = "";
+  const reader = response.body?.getReader();
+  if (reader) {
+    const decoder = new TextDecoder();
+    let bytesRead = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytesRead += value.byteLength;
+        if (bytesRead > maxBytes) {
+          void reader.cancel().catch(() => {});
+          throw new Error(sizeError);
+        }
+        body += decoder.decode(value, { stream: true });
+      }
+      body += decoder.decode();
+    } finally {
+      reader.releaseLock();
+    }
   }
 
+  return {
+    body,
+    etag: response.headers.get("etag"),
+    lastModified: response.headers.get("last-modified"),
+  };
+}
+
+export async function downloadSource(
+  url: string,
+  options?: { headers?: Record<string, string>; maxBytes?: number },
+) {
+  const { body } = await fetchSource(url, options);
+  if (body === null) throw new Error("Upstream returned HTTP 304.");
   return body;
 }
 
