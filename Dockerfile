@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-FROM node:24.18.0-bookworm-slim AS build
+FROM node:26.14.0-bookworm-slim AS build
 
 WORKDIR /app
 ENV OPENEDL_PLATFORM=node
@@ -11,7 +11,7 @@ RUN --mount=type=cache,target=/root/.npm npm ci
 COPY . .
 RUN npm test
 
-FROM node:24.18.0-bookworm-slim AS runtime
+FROM node:26.14.0-bookworm-slim AS runtime
 
 WORKDIR /app
 ENV NODE_ENV=production \
